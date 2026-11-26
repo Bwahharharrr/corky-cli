@@ -2,6 +2,7 @@
 name = "corky"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 
 [dependencies]
 clap = { version = "4.0", features = ["derive"] }
@@ -10,6 +11,9 @@ inquire = "0.6"  # For interactive service selection
 libc = "0.2"     # For checking root privileges
 toml = "0.8"     # For parsing Cargo.toml
 serde = { version = "1.0", features = ["derive"] }  # For deserializing TOML
+serde_json = "1"
+sha2 = "0.10.9"
+tempfile = "3"
 
 [corky]
 is_corky_package = true

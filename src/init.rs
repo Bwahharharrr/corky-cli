@@ -1,7 +1,10 @@
+use crate::{artifact, files, qubes};
+#[path = "deployment.rs"]
+mod deployment;
 use serde::Deserialize;
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -10,6 +13,8 @@ use std::process::{Command, Stdio};
 // ─────────────────────────────────────────────────────────────────────────────
 pub const SUDO_BIN: &str = "sudo";
 pub const ENV_ELEVATED_FLAG: &str = "CORKY_ELEVATED";
+const ENV_RELEASE_PATH: &str = "CORKY_RELEASE_PATH";
+const ENV_MANIFEST_SHA256: &str = "CORKY_MANIFEST_SHA256";
 pub const ENV_BINARY_CHECKSUM: &str = "CORKY_BINARY_CHECKSUM";
 pub const ENV_ORIGINAL_CWD: &str = "CORKY_ORIGINAL_CWD";
 pub const ENV_INIT_BACKEND: &str = "CORKY_INIT_BACKEND";
@@ -25,7 +30,6 @@ pub const C_RED: &str = "\x1b[31m";
 pub const C_YELLOW: &str = "\x1b[33m";
 pub const C_BLUE: &str = "\x1b[34m";
 pub const C_WHITE: &str = "\x1b[37m";
-pub const C_CYAN: &str = "\x1b[36m";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Init backend enum
@@ -76,20 +80,10 @@ pub struct ServiceInfo {
 pub fn detect_backend() -> InitBackend {
     // 1. Explicit override via environment variable
     if let Ok(val) = env::var(ENV_INIT_BACKEND) {
-        match val.to_lowercase().as_str() {
-            "systemd" => {
-                return InitBackend::Systemd {
-                    scope: detect_systemd_scope(),
-                };
-            }
-            "supervisor" | "supervisord" => return InitBackend::Supervisor,
-            other => {
-                eprintln!(
-                    "{C_YELLOW}[WARN]{C_RESET} Unknown {}='{}', auto-detecting.",
-                    ENV_INIT_BACKEND, other
-                );
-            }
+        if let Some(backend) = backend_override(&val) {
+            return backend;
         }
+        eprintln!("{C_YELLOW}[WARN]{C_RESET} Unknown {ENV_INIT_BACKEND}={val:?}, auto-detecting.");
     }
 
     // 2. systemd: check /run/systemd/system
@@ -105,17 +99,29 @@ pub fn detect_backend() -> InitBackend {
     }
 
     // 4. Neither found
-    exit_error(
-        &format!(
-            "No supported init system detected (checked systemd, supervisor).\n\
+    exit_error(&format!(
+        "No supported init system detected (checked systemd, supervisor).\n\
              Set {}=systemd|supervisor to override.",
-            ENV_INIT_BACKEND
-        ),
-    );
+        ENV_INIT_BACKEND
+    ));
+}
+
+fn backend_override(value: &str) -> Option<InitBackend> {
+    match value.to_ascii_lowercase().as_str() {
+        "systemd" => Some(InitBackend::Systemd {
+            scope: detect_systemd_scope(),
+        }),
+        "supervisor" | "supervisord" => Some(InitBackend::Supervisor),
+        _ => None,
+    }
 }
 
 fn detect_systemd_scope() -> String {
-    if is_root() { "system".to_string() } else { "user".to_string() }
+    if is_root() {
+        "system".to_string()
+    } else {
+        "user".to_string()
+    }
 }
 
 fn is_systemd_available() -> bool {
@@ -154,7 +160,7 @@ pub fn check_migration_warning(backend: &InitBackend) {
                         orphans.len()
                     );
                     for o in &orphans {
-                        eprintln!("  rm {}", o.path().display());
+                        eprintln!("  {}", o.path().display());
                     }
                 }
             }
@@ -176,7 +182,7 @@ pub fn check_migration_warning(backend: &InitBackend) {
                         orphans.len()
                     );
                     for o in &orphans {
-                        eprintln!("  rm {}", o.path().display());
+                        eprintln!("  {}", o.path().display());
                     }
                 }
             }
@@ -189,19 +195,27 @@ pub fn check_migration_warning(backend: &InitBackend) {
 // ─────────────────────────────────────────────────────────────────────────────
 #[derive(Deserialize)]
 struct CargoToml {
-    package: Option<Package>,
-    corky: Option<CorkyConfig>,
+    #[serde(skip)]
+    digest: String,
+    package: Package,
+    #[serde(default)]
+    corky: CorkyConfig,
 }
 
 #[derive(Deserialize)]
 struct Package {
-    name: Option<String>,
+    #[serde(rename = "default-run")]
+    default_run: Option<String>,
+    name: String,
     description: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct CorkyConfig {
-    is_corky_package: Option<bool>,
+    #[serde(default)]
+    is_corky_package: bool,
+    #[serde(default)]
+    qubes_autostart: bool,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -213,49 +227,58 @@ pub fn list_corky_services(backend: &InitBackend) -> Vec<ServiceInfo> {
         InitBackend::Systemd { .. } => list_corky_services_systemd(),
         InitBackend::Supervisor => list_corky_services_supervisor(),
     }
+    .unwrap_or_else(|e| exit_error(&format!("Discovering Corky services: {e}")))
 }
 
-fn list_corky_services_systemd() -> Vec<ServiceInfo> {
+fn list_corky_services_systemd() -> io::Result<Vec<ServiceInfo>> {
     let mut services = Vec::new();
-
-    // User-scope services
-    if let Ok(output) = Command::new("systemctl")
-        .args(["--user", "list-unit-files", "corky-*.service", "--no-legend"])
-        .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                if let Some(info) = parse_systemd_service(line, "user") {
-                    services.push(info);
-                }
+    let mut reachable = false;
+    let mut errors = Vec::new();
+    for scope in ["user", "system"] {
+        let mut cmd = Command::new("systemctl");
+        if scope == "user" {
+            cmd.arg("--user");
+        }
+        match cmd
+            .args([
+                "list-unit-files",
+                "corky-*.service",
+                "--no-legend",
+                "--no-pager",
+            ])
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                reachable = true;
+                services.extend(
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .filter_map(|line| parse_systemd_service(line, scope)),
+                );
             }
+            Ok(output) => errors.push(format!(
+                "{scope}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(e) => errors.push(format!("{scope}: {e}")),
         }
     }
-
-    // System-scope services
-    if let Ok(output) = Command::new("systemctl")
-        .args(["list-unit-files", "corky-*.service", "--no-legend"])
-        .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                if let Some(info) = parse_systemd_service(line, "system") {
-                    services.push(info);
-                }
-            }
-        }
+    if reachable {
+        Ok(services)
+    } else {
+        Err(io::Error::other(errors.join("; ")))
     }
-
-    services
 }
 
 fn parse_systemd_service(line: &str, scope: &str) -> Option<ServiceInfo> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if !parts.is_empty() {
         let first_part = parts[0];
-        if first_part.starts_with("corky-") && first_part.ends_with(".service") {
+        if first_part.starts_with("corky-")
+            && first_part
+                .strip_suffix(".service")
+                .is_some_and(is_valid_service_name)
+        {
             let name = first_part.trim_end_matches(".service").to_string();
             return Some(ServiceInfo {
                 name,
@@ -268,17 +291,19 @@ fn parse_systemd_service(line: &str, scope: &str) -> Option<ServiceInfo> {
     None
 }
 
-fn list_corky_services_supervisor() -> Vec<ServiceInfo> {
+fn list_corky_services_supervisor() -> io::Result<Vec<ServiceInfo>> {
+    let mut reachable = false;
     let mut services = Vec::new();
 
     // Method 1: Parse supervisorctl status output
-    if let Ok(output) = Command::new("supervisorctl").arg("status").output() {
+    if let Ok(output) = deployment::manager("supervisorctl").arg("status").output() {
         // exit code 3 = some processes not running, still valid output
         if output.status.success() || output.status.code() == Some(3) {
+            reachable = true;
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
                 let name = line.split_whitespace().next().unwrap_or("");
-                if name.starts_with("corky-") {
+                if name.starts_with("corky-") && is_valid_service_name(name) {
                     services.push(ServiceInfo {
                         name: name.to_string(),
                         backend: InitBackend::Supervisor,
@@ -295,7 +320,8 @@ fn list_corky_services_supervisor() -> Vec<ServiceInfo> {
             let fname = file_name.to_string_lossy();
             if fname.starts_with("corky-") && fname.ends_with(".conf") {
                 let svc_name = fname.trim_end_matches(".conf").to_string();
-                if !services.iter().any(|s| s.name == svc_name) {
+                if is_valid_service_name(&svc_name) && !services.iter().any(|s| s.name == svc_name)
+                {
                     services.push(ServiceInfo {
                         name: svc_name,
                         backend: InitBackend::Supervisor,
@@ -305,7 +331,13 @@ fn list_corky_services_supervisor() -> Vec<ServiceInfo> {
         }
     }
 
-    services
+    if reachable || !services.is_empty() {
+        Ok(services)
+    } else {
+        Err(io::Error::other(
+            "Supervisor is unreachable and no Corky program configurations were found",
+        ))
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -313,7 +345,12 @@ fn list_corky_services_supervisor() -> Vec<ServiceInfo> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub fn run_service_action(action: &str, service_info: &ServiceInfo) {
-    elevate_if_needed(service_info);
+    elevate_if_needed(service_info, action);
+    let _lock = mutation_lock(
+        action != "status"
+            && is_root()
+            && !matches!(&service_info.backend, InitBackend::Systemd{scope} if scope=="user"),
+    );
 
     match &service_info.backend {
         InitBackend::Systemd { scope } => {
@@ -335,7 +372,7 @@ pub fn run_service_action(action: &str, service_info: &ServiceInfo) {
                     .stdout(Stdio::inherit())
                     .stderr(Stdio::inherit())
                     .status()
-                    .expect("Failed to run systemctl");
+                    .unwrap_or_else(|e| exit_error(&format!("Failed to run systemctl: {e}")));
                 std::process::exit(status.code().unwrap_or(1));
             } else {
                 match cmd
@@ -366,10 +403,7 @@ pub fn run_service_action(action: &str, service_info: &ServiceInfo) {
                         std::process::exit(exit_code);
                     }
                     Err(e) => {
-                        eprintln!(
-                            "{C_RED}[ERROR]{C_RESET} Failed to execute systemctl: {}",
-                            e
-                        );
+                        eprintln!("{C_RED}[ERROR]{C_RESET} Failed to execute systemctl: {}", e);
                         std::process::exit(1);
                     }
                 }
@@ -381,13 +415,13 @@ pub fn run_service_action(action: &str, service_info: &ServiceInfo) {
                 action, service_info.name
             );
 
-            let status = Command::new("supervisorctl")
+            let status = deployment::manager("supervisorctl")
                 .args([action, &service_info.name])
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .status()
-                .expect("Failed to run supervisorctl");
+                .unwrap_or_else(|e| exit_error(&format!("Failed to run supervisorctl: {e}")));
 
             let exit_code = status.code().unwrap_or(1);
             if action != "status" {
@@ -409,137 +443,65 @@ pub fn run_service_action(action: &str, service_info: &ServiceInfo) {
     }
 }
 
-/// Enable a service (auto-start).
-pub fn run_service_enable(service_info: &ServiceInfo) {
-    elevate_if_needed(service_info);
-
-    match &service_info.backend {
+pub fn set_service_enabled(service: &ServiceInfo, enabled: bool) {
+    let action = if enabled { "enable" } else { "disable" };
+    elevate_if_needed(service, action);
+    let system = !matches!(&service.backend, InitBackend::Systemd {scope} if scope == "user");
+    let _lock = mutation_lock(system);
+    let result = match &service.backend {
         InitBackend::Systemd { scope } => {
             let mut cmd = Command::new("systemctl");
             if scope == "user" {
                 cmd.arg("--user");
             }
-            println!(
-                "{C_GREEN}[INFO]{C_RESET} Running: systemctl enable {}.service",
-                service_info.name
-            );
-            match cmd
-                .arg("enable")
-                .arg(format!("{}.service", service_info.name))
-                .output()
-            {
-                Ok(output) => {
-                    if !output.stdout.is_empty() {
-                        println!("{}", String::from_utf8_lossy(&output.stdout));
-                    }
-                    if !output.stderr.is_empty() {
-                        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
-                    }
-                    if output.status.success() {
-                        println!(
-                            "{C_BGREEN}[OK]{C_RESET} Service {} enabled",
-                            service_info.name
-                        );
-                    } else {
-                        eprintln!(
-                            "{C_RED}[ERROR]{C_RESET} Failed to enable {}",
-                            service_info.name
-                        );
-                        std::process::exit(1);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("{C_RED}[ERROR]{C_RESET} Failed to run systemctl: {}", e);
-                    std::process::exit(1);
-                }
-            }
-        }
-        InitBackend::Supervisor => {
-            let conf_path = supervisor_conf_path(&service_info.name);
-            if !conf_path.exists() {
-                exit_error(&format!(
-                    "Supervisor config not found: {}. Is the service installed?",
-                    conf_path.display()
-                ));
-            }
-            set_supervisor_autostart(&conf_path, true);
-            run_cmd_expect_ok("supervisorctl", &["reread"]);
-            run_cmd_expect_ok("supervisorctl", &["update"]);
-            println!(
-                "{C_BGREEN}[OK]{C_RESET} Service {} enabled (autostart=true)",
-                service_info.name
-            );
-        }
-    }
-}
-
-/// Disable a service (no auto-start).
-pub fn run_service_disable(service_info: &ServiceInfo) {
-    elevate_if_needed(service_info);
-
-    match &service_info.backend {
-        InitBackend::Systemd { scope } => {
-            let mut cmd = Command::new("systemctl");
+            let unit = format!("{}.service", service.name);
+            let hook = system && qubes::has_hook(&service.name);
+            let previous = if hook {
+                Some(
+                    cmd.arg("is-enabled")
+                        .arg(&unit)
+                        .output()
+                        .unwrap_or_else(|e| exit_error(&e.to_string())),
+                )
+            } else {
+                None
+            };
+            let mut args = Vec::new();
             if scope == "user" {
-                cmd.arg("--user");
+                args.push("--user");
             }
-            println!(
-                "{C_GREEN}[INFO]{C_RESET} Running: systemctl disable {}.service",
-                service_info.name
-            );
-            match cmd
-                .arg("disable")
-                .arg(format!("{}.service", service_info.name))
-                .output()
-            {
-                Ok(output) => {
-                    if !output.stdout.is_empty() {
-                        println!("{}", String::from_utf8_lossy(&output.stdout));
-                    }
-                    if !output.stderr.is_empty() {
-                        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
-                    }
-                    if output.status.success() {
-                        println!(
-                            "{C_BGREEN}[OK]{C_RESET} Service {} disabled",
-                            service_info.name
-                        );
-                    } else {
-                        eprintln!(
-                            "{C_RED}[ERROR]{C_RESET} Failed to disable {}",
-                            service_info.name
-                        );
-                        std::process::exit(1);
-                    }
+            args.extend([action, unit.as_str()]);
+            deployment::checked("systemctl", &args).and_then(|()| {
+                if !hook {
+                    return Ok(());
                 }
-                Err(e) => {
-                    eprintln!("{C_RED}[ERROR]{C_RESET} Failed to run systemctl: {}", e);
-                    std::process::exit(1);
+                if let Err(e) = qubes::set_enabled(&service.name, enabled) {
+                    if let Some(state) = previous {
+                        let previous_state = String::from_utf8_lossy(&state.stdout);
+                        deployment::restore_enablement(&unit, previous_state.trim()).map_err(
+                            |other| io::Error::other(format!("{e}; restoring boot state: {other}")),
+                        )?;
+                    }
+                    return Err(e);
                 }
-            }
+                Ok(())
+            })
         }
-        InitBackend::Supervisor => {
-            let conf_path = supervisor_conf_path(&service_info.name);
-            if !conf_path.exists() {
-                exit_error(&format!(
-                    "Supervisor config not found: {}. Is the service installed?",
-                    conf_path.display()
-                ));
-            }
-            set_supervisor_autostart(&conf_path, false);
-            run_cmd_expect_ok("supervisorctl", &["reread"]);
-            run_cmd_expect_ok("supervisorctl", &["update"]);
-            println!(
-                "{C_BGREEN}[OK]{C_RESET} Service {} disabled (autostart=false)",
-                service_info.name
-            );
-        }
+        InitBackend::Supervisor => deployment::change_supervisor_autostart(&service.name, enabled),
+    };
+    if let Err(e) = result {
+        exit_error(&format!("{action} {}: {e}", service.name));
     }
+    println!(
+        "{C_BGREEN}[OK]{C_RESET} Service {} {}",
+        service.name,
+        past_tense(action)
+    );
 }
 
 /// Follow/stream logs for a service.
 pub fn run_service_logs(service_info: &ServiceInfo) -> ! {
-    elevate_if_needed(service_info);
+    elevate_if_needed(service_info, "logs");
 
     match &service_info.backend {
         InitBackend::Systemd { scope } => {
@@ -555,17 +517,17 @@ pub fn run_service_logs(service_info: &ServiceInfo) -> ! {
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .status()
-                .expect("Failed to run journalctl");
+                .unwrap_or_else(|e| exit_error(&format!("Failed to run journalctl: {e}")));
             std::process::exit(status.code().unwrap_or(1));
         }
         InitBackend::Supervisor => {
-            let status = Command::new("supervisorctl")
+            let status = deployment::manager("supervisorctl")
                 .args(["tail", "-f", &service_info.name])
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .status()
-                .expect("Failed to run supervisorctl tail");
+                .unwrap_or_else(|e| exit_error(&format!("Failed to run supervisorctl tail: {e}")));
             std::process::exit(status.code().unwrap_or(1));
         }
     }
@@ -576,671 +538,134 @@ pub fn run_service_logs(service_info: &ServiceInfo) -> ! {
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub fn install_service(backend: &InitBackend, dry_run: bool, skip_init: bool) {
-    // Step 1: Validate
-    section("Validating Corky package");
-    validate_corky_package_or_exit();
-    println!(
-        "{C_BGREEN}[OK]{C_RESET} {C_WHITE}Found Cargo.toml with [corky] is_corky_package=true{C_RESET}"
-    );
-
-    // Step 2: Build
-    section("Building (release)");
-    if dry_run {
-        println!("{C_CYAN}[DRY-RUN]{C_RESET} Would run: cargo build --release");
-    } else {
-        println!("{C_GREEN}[INFO]{C_RESET} Running: cargo build --release");
-        let status = Command::new("cargo")
-            .arg("build")
-            .arg("--release")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .expect("Failed to run cargo build --release");
-        if !status.success() {
-            eprintln!("{C_RED}[ERROR]{C_RESET} cargo build --release failed.");
-            std::process::exit(status.code().unwrap_or(1));
-        }
-    }
-
-    // Step 3: Compute checksum
-    let (raw_pkg_name, _) = pkg_name_and_description()
-        .unwrap_or_else(|| ("corky".to_string(), "corky service".to_string()));
-    let target_bin = Path::new("target").join("release").join(&raw_pkg_name);
-    let checksum = if !dry_run {
-        compute_file_checksum(&target_bin).unwrap_or_else(|| {
-            eprintln!(
-                "{C_RED}[ERROR]{C_RESET} Failed to compute checksum of {}",
-                target_bin.display()
-            );
-            std::process::exit(1);
-        })
-    } else {
-        String::new()
-    };
-
-    // Step 4: Elevate if needed, passing backend and checksum through env
-    if !is_root() {
-        println!("{C_GREEN}[INFO]{C_RESET} Elevating with sudo to install service...");
-        let args: Vec<String> = env::args().skip(1).collect();
-        let backend_str = backend.to_string();
-        elevate_privileges(
-            &args,
-            &[
-                (ENV_BINARY_CHECKSUM, &checksum),
-                (ENV_INIT_BACKEND, &backend_str),
-            ],
-        );
-    }
-
-    // Phase 2 (root): install binary and config
-    let cwd = env::var(ENV_ORIGINAL_CWD)
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-
-    if let Err(e) = env::set_current_dir(&cwd) {
-        eprintln!(
-            "{C_YELLOW}[WARN]{C_RESET} Could not change to original directory {}: {}",
-            cwd.display(),
-            e
-        );
-    }
-
-    let (raw_pkg_name, description) = pkg_name_and_description().unwrap_or_else(|| {
-        eprintln!("{C_YELLOW}[WARN]{C_RESET} Using fallback metadata (could not read Cargo.toml).");
-        ("corky".to_string(), "corky service".to_string())
-    });
-
-    let service_name = ensure_corky_prefix(&raw_pkg_name);
-    let target_bin = Path::new("target").join("release").join(&raw_pkg_name);
-    let install_bin = Path::new(BIN_PATH_SYSTEM).join(&raw_pkg_name);
-
-    // Verify binary integrity (TOCTOU protection)
-    if !dry_run {
-        if let Ok(expected_checksum) = env::var(ENV_BINARY_CHECKSUM) {
-            if !expected_checksum.is_empty() {
-                let actual_checksum = compute_file_checksum(&target_bin).unwrap_or_default();
-                if actual_checksum != expected_checksum {
-                    eprintln!("{C_RED}[ERROR]{C_RESET} Binary checksum mismatch! The binary may have been tampered with.");
-                    eprintln!("Expected: {}", expected_checksum);
-                    eprintln!("Actual:   {}", actual_checksum);
-                    eprintln!("Please rebuild and try again.");
-                    std::process::exit(1);
-                }
-                println!("{C_GREEN}[INFO]{C_RESET} Binary integrity verified.");
-            }
-        }
-    }
-
-    // Install binary
-    section("Installing binary");
-    if dry_run {
+    let manifest = load_package();
+    let name = &manifest.package.name;
+    let service_name = ensure_corky_prefix(name);
+    let install_bin = Path::new(BIN_PATH_SYSTEM).join(name);
+    let cwd = env::current_dir().unwrap_or_else(|e| exit_error(&format!("Working directory: {e}")));
+    let workdir = config_path_value(&cwd, backend).unwrap_or_else(|e| exit_error(&e));
+    let description = manifest
+        .package
+        .description
+        .as_deref()
+        .unwrap_or("corky service")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let user = installing_user();
+    let appvm = qubes_layout(backend, &manifest, false);
+    let release = if dry_run {
         println!(
-            "{C_CYAN}[DRY-RUN]{C_RESET} Would install: {} -> {} (0755)",
-            target_bin.display(),
+            "[DRY-RUN] Would run: cargo build --release for {name} and install its executable at {}",
             install_bin.display()
         );
+        None
+    } else if elevated() {
+        let path = env::var_os(ENV_RELEASE_PATH)
+            .unwrap_or_else(|| exit_error("Missing release path from build"));
+        let digest = env::var(ENV_BINARY_CHECKSUM)
+            .unwrap_or_else(|_| exit_error("Missing release SHA-256 from build"));
+        Some((PathBuf::from(path), digest))
     } else {
-        let data = fs::read(&target_bin).unwrap_or_else(|e| {
-            eprintln!(
-                "{C_RED}[ERROR]{C_RESET} Read {}: {}",
-                target_bin.display(),
-                e
-            );
-            std::process::exit(1);
-        });
-        fs::create_dir_all(BIN_PATH_SYSTEM).unwrap_or_else(|e| {
-            eprintln!("{C_RED}[ERROR]{C_RESET} create {}: {}", BIN_PATH_SYSTEM, e);
-            std::process::exit(1);
-        });
-        if let Err(e) = fs::write(&install_bin, &data) {
-            // ETXTBSY: binary is currently running -- stop it first, then retry
-            if e.raw_os_error() == Some(26) {
-                eprintln!(
-                    "{C_YELLOW}[WARN]{C_RESET} Binary is running. Stopping {} before overwriting...",
-                    service_name
-                );
-                match backend {
-                    InitBackend::Systemd { .. } => {
-                        let _ = run_cmd("systemctl", &["stop", &service_name]);
-                    }
-                    InitBackend::Supervisor => {
-                        let _ = run_cmd("supervisorctl", &["stop", &service_name]);
-                    }
-                }
-                fs::write(&install_bin, &data).unwrap_or_else(|e2| {
-                    eprintln!(
-                        "{C_RED}[ERROR]{C_RESET} write {} (after stop): {}",
-                        install_bin.display(),
-                        e2
-                    );
-                    std::process::exit(1);
-                });
-            } else {
-                eprintln!(
-                    "{C_RED}[ERROR]{C_RESET} write {}: {}",
-                    install_bin.display(),
-                    e
-                );
-                std::process::exit(1);
-            }
-        }
-        let mut perms = fs::metadata(&install_bin)
-            .map(|m| m.permissions())
-            .unwrap_or_else(|e| {
-                eprintln!(
-                    "{C_RED}[ERROR]{C_RESET} stat {}: {}",
-                    install_bin.display(),
-                    e
-                );
-                std::process::exit(1);
-            });
-        perms.set_mode(0o755);
-        fs::set_permissions(&install_bin, perms).unwrap_or_else(|e| {
-            eprintln!(
-                "{C_RED}[ERROR]{C_RESET} chmod {}: {}",
-                install_bin.display(),
-                e
-            );
-            std::process::exit(1);
-        });
-        println!("{C_GREEN}[INFO]{C_RESET} Installed: {}", install_bin.display());
-    }
-
-    // Write init-system config
-    if !cwd.is_dir() {
-        eprintln!(
-            "{C_RED}[ERROR]{C_RESET} Working directory does not exist: {}",
-            cwd.display()
-        );
-        eprintln!("Please run this command from a valid directory.");
-        std::process::exit(1);
-    }
-
-    let user = installing_user();
-    let group = primary_group_for_user(&user);
-
-    match backend {
-        InitBackend::Systemd { .. } => {
-            install_systemd_config(
-                dry_run,
-                skip_init,
-                &service_name,
-                &description,
-                &install_bin,
-                &cwd,
-                &user,
-                &group,
+        section("Building (release)");
+        let path = artifact::build(
+            build_command(),
+            name,
+            manifest.package.default_run.as_deref(),
+        )
+        .unwrap_or_else(|e| exit_error(&format!("Building {name}: {e}")));
+        let digest = artifact::checksum(&path)
+            .unwrap_or_else(|e| exit_error(&format!("Reading release: {e}")));
+        if !is_root() {
+            let args: Vec<String> = env::args().skip(1).collect();
+            let source = path
+                .to_str()
+                .unwrap_or_else(|| exit_error("Cargo returned a non-UTF-8 executable path"));
+            elevate_privileges(
+                &args,
+                &[
+                    (ENV_RELEASE_PATH, source),
+                    (ENV_BINARY_CHECKSUM, &digest),
+                    (ENV_MANIFEST_SHA256, &manifest.digest),
+                    (ENV_INIT_BACKEND, &backend.to_string()),
+                ],
             );
         }
-        InitBackend::Supervisor => {
-            install_supervisor_config(
-                dry_run,
-                skip_init,
-                &service_name,
-                &description,
-                &install_bin,
-                &cwd,
-                &user,
-            );
-        }
-    }
+        Some((path, digest))
+    };
+
+    let _lock = mutation_lock(!dry_run);
+    let layout = deployment::Layout::new(backend, &service_name, &install_bin, appvm)
+        .unwrap_or_else(|e| exit_error(&e.to_string()));
+    let config = match backend {
+        InitBackend::Systemd { .. } => systemd_config(&description, &install_bin, &workdir, &user),
+        InitBackend::Supervisor => generate_supervisor_conf(
+            &service_name,
+            &description,
+            &install_bin,
+            Path::new(&workdir),
+            &user,
+        ),
+    };
+    layout
+        .install(release, &config, dry_run, skip_init)
+        .unwrap_or_else(|e| exit_error(&e.to_string()));
 }
 
-fn install_systemd_config(
-    dry_run: bool,
-    skip_init: bool,
-    service_name: &str,
-    description: &str,
-    install_bin: &Path,
-    cwd: &Path,
-    user: &str,
-    group: &str,
-) {
-    let unit_path = Path::new(UNIT_DIR_SYSTEM).join(format!("{}.service", service_name));
-
-    section("Writing systemd unit");
-    let unit_contents = format!(
-        r#"[Unit]
+fn systemd_config(description: &str, binary: &Path, working_dir: &str, user: &str) -> String {
+    let group = primary_group_for_user(user);
+    let mut description = description.replace('%', "%%");
+    if description.ends_with('\\') {
+        description.push('.');
+    }
+    let exec_path = binary.display();
+    format!(
+        r#"# Managed by corky install
+[Unit]
 Description={description}
 Wants=network-online.target
 After=network-online.target
 
 [Service]
+Type=exec
 User={user}
 Group={group}
-WorkingDirectory={workdir}
+WorkingDirectory={working_dir}
 ExecStart={exec_path}
 ExecStartPre=/usr/bin/test -x {exec_path}
 Restart=on-failure
-RestartSec=1
+RestartSec=5s
 ProtectHome=no
 
 [Install]
 WantedBy=multi-user.target
-"#,
-        description = description,
-        user = user,
-        group = group,
-        workdir = cwd.display(),
-        exec_path = install_bin.display(),
-    );
-
-    if dry_run {
-        println!(
-            "{C_CYAN}[DRY-RUN]{C_RESET} Would write unit: {}",
-            unit_path.display()
-        );
-        println!(
-            "---------- unit file ----------\n{}\n-------------------------------",
-            unit_contents
-        );
-    } else {
-        fs::write(&unit_path, unit_contents).unwrap_or_else(|e| {
-            eprintln!(
-                "{C_RED}[ERROR]{C_RESET} write {}: {}",
-                unit_path.display(),
-                e
-            );
-            std::process::exit(1);
-        });
-        // Best-effort SELinux relabel
-        let _ = Command::new("restorecon")
-            .arg("-v")
-            .arg(&unit_path)
-            .status();
-        let _ = Command::new("restorecon")
-            .arg("-v")
-            .arg(install_bin)
-            .status();
-        println!(
-            "{C_GREEN}[INFO]{C_RESET} Wrote unit: {}",
-            unit_path.display()
-        );
-    }
-
-    section("Reloading & enabling service");
-    if dry_run {
-        if skip_init {
-            println!("{C_CYAN}[DRY-RUN]{C_RESET} --skip-init: Would skip systemctl commands");
-        } else {
-            println!("{C_CYAN}[DRY-RUN]{C_RESET} Would run: systemctl daemon-reload");
-            println!(
-                "{C_CYAN}[DRY-RUN]{C_RESET} Would run: systemctl enable {}",
-                service_name
-            );
-            println!(
-                "{C_CYAN}[DRY-RUN]{C_RESET} Would run: systemctl start {}",
-                service_name
-            );
-        }
-    } else if skip_init {
-        println!("{C_YELLOW}[SKIP]{C_RESET} systemctl daemon-reload");
-        println!("{C_YELLOW}[SKIP]{C_RESET} systemctl enable {}", service_name);
-        println!("{C_YELLOW}[SKIP]{C_RESET} systemctl start {}", service_name);
-    } else {
-        run_cmd_expect_ok("systemctl", &["daemon-reload"]);
-        run_cmd_expect_ok("systemctl", &["enable", service_name]);
-        let ok = run_cmd("systemctl", &["start", service_name]);
-        if !ok {
-            eprintln!(
-                "{C_RED}[ERROR]{C_RESET} Failed to start service. Try: systemctl status {}",
-                service_name
-            );
-            std::process::exit(1);
-        }
-    }
-
-    section("Done");
-    if skip_init && !dry_run {
-        println!(
-            "{C_BGREEN}[SUCCESS]{C_RESET} {} installed (binary + unit file).",
-            service_name
-        );
-        println!("  Binary: {}", install_bin.display());
-        println!("  Unit:   {}", unit_path.display());
-        println!();
-        println!("To run manually:");
-        println!("  cd {} && {}", cwd.display(), install_bin.display());
-    } else {
-        println!(
-            "{C_BGREEN}[SUCCESS]{C_RESET} {} installed and started.",
-            service_name
-        );
-        println!("  Binary: {}", install_bin.display());
-        println!("  Unit:   {}", unit_path.display());
-        println!(
-            "  Manage: systemctl [status|restart|stop] {}",
-            service_name
-        );
-    }
-}
-
-fn install_supervisor_config(
-    dry_run: bool,
-    skip_init: bool,
-    service_name: &str,
-    description: &str,
-    install_bin: &Path,
-    cwd: &Path,
-    user: &str,
-) {
-    let conf_path = supervisor_conf_path(service_name);
-
-    section("Writing supervisor config");
-    let conf_contents = generate_supervisor_conf(service_name, description, install_bin, cwd, user);
-
-    if dry_run {
-        println!(
-            "{C_CYAN}[DRY-RUN]{C_RESET} Would write config: {}",
-            conf_path.display()
-        );
-        println!(
-            "---------- supervisor config ----------\n{}\n---------------------------------------",
-            conf_contents
-        );
-    } else {
-        fs::create_dir_all(SUPERVISOR_CONF_DIR).unwrap_or_else(|e| {
-            eprintln!(
-                "{C_RED}[ERROR]{C_RESET} create {}: {}",
-                SUPERVISOR_CONF_DIR, e
-            );
-            std::process::exit(1);
-        });
-        fs::write(&conf_path, conf_contents).unwrap_or_else(|e| {
-            eprintln!(
-                "{C_RED}[ERROR]{C_RESET} write {}: {}",
-                conf_path.display(),
-                e
-            );
-            std::process::exit(1);
-        });
-        println!(
-            "{C_GREEN}[INFO]{C_RESET} Wrote config: {}",
-            conf_path.display()
-        );
-    }
-
-    section("Registering & starting service");
-    if dry_run {
-        if skip_init {
-            println!(
-                "{C_CYAN}[DRY-RUN]{C_RESET} --skip-init: Would skip supervisorctl commands"
-            );
-        } else {
-            println!("{C_CYAN}[DRY-RUN]{C_RESET} Would run: supervisorctl reread");
-            println!("{C_CYAN}[DRY-RUN]{C_RESET} Would run: supervisorctl update");
-            println!(
-                "{C_CYAN}[DRY-RUN]{C_RESET} Would run: supervisorctl start {}",
-                service_name
-            );
-        }
-    } else if skip_init {
-        println!("{C_YELLOW}[SKIP]{C_RESET} supervisorctl reread");
-        println!("{C_YELLOW}[SKIP]{C_RESET} supervisorctl update");
-        println!(
-            "{C_YELLOW}[SKIP]{C_RESET} supervisorctl start {}",
-            service_name
-        );
-    } else {
-        run_cmd_expect_ok("supervisorctl", &["reread"]);
-        run_cmd_expect_ok("supervisorctl", &["update"]);
-        // After update, supervisor may auto-start the service (autostart=true).
-        // Explicitly start to be sure.
-        let ok = run_cmd("supervisorctl", &["start", service_name]);
-        if !ok {
-            // Not fatal -- update may have already started it
-            eprintln!(
-                "{C_YELLOW}[WARN]{C_RESET} supervisorctl start returned non-zero (may already be running)"
-            );
-        }
-    }
-
-    section("Done");
-    if skip_init && !dry_run {
-        println!(
-            "{C_BGREEN}[SUCCESS]{C_RESET} {} installed (binary + config).",
-            service_name
-        );
-        println!("  Binary: {}", install_bin.display());
-        println!("  Config: {}", conf_path.display());
-        println!();
-        println!("To activate:");
-        println!("  supervisorctl reread && supervisorctl update");
-    } else {
-        println!(
-            "{C_BGREEN}[SUCCESS]{C_RESET} {} installed and started.",
-            service_name
-        );
-        println!("  Binary: {}", install_bin.display());
-        println!("  Config: {}", conf_path.display());
-        println!(
-            "  Manage: supervisorctl [status|restart|stop] {}",
-            service_name
-        );
-    }
+"#
+    )
 }
 
 pub fn uninstall_service(backend: &InitBackend, dry_run: bool, skip_init: bool) {
-    // Elevate if needed
-    if !is_root() {
-        println!("{C_GREEN}[INFO]{C_RESET} Elevating with sudo to uninstall service...");
+    let manifest = load_package();
+    if !dry_run && !is_root() {
         let args: Vec<String> = env::args().skip(1).collect();
-        let backend_str = backend.to_string();
-        elevate_privileges(&args, &[(ENV_INIT_BACKEND, &backend_str)]);
+        elevate_privileges(
+            &args,
+            &[
+                (ENV_INIT_BACKEND, &backend.to_string()),
+                (ENV_MANIFEST_SHA256, &manifest.digest),
+            ],
+        );
     }
-
-    if let Ok(original_cwd) = env::var(ENV_ORIGINAL_CWD) {
-        let _ = env::set_current_dir(&original_cwd);
-    }
-
     section("Uninstall service");
-    let (raw_pkg_name, _) = pkg_name_and_description()
-        .unwrap_or_else(|| ("corky".to_string(), "corky service".to_string()));
-    let service_name = ensure_corky_prefix(&raw_pkg_name);
-    let bin_path = Path::new(BIN_PATH_SYSTEM).join(&raw_pkg_name);
-
-    match backend {
-        InitBackend::Systemd { .. } => {
-            uninstall_systemd(dry_run, skip_init, &service_name, &bin_path);
-        }
-        InitBackend::Supervisor => {
-            uninstall_supervisor(dry_run, skip_init, &service_name, &bin_path);
-        }
-    }
+    let service_name = ensure_corky_prefix(&manifest.package.name);
+    let bin_path = Path::new(BIN_PATH_SYSTEM).join(&manifest.package.name);
+    let appvm = qubes_layout(backend, &manifest, true);
+    let _lock = mutation_lock(!dry_run);
+    let layout = deployment::Layout::new(backend, &service_name, &bin_path, appvm)
+        .unwrap_or_else(|e| exit_error(&e.to_string()));
+    layout
+        .uninstall(dry_run, skip_init)
+        .unwrap_or_else(|e| exit_error(&e.to_string()));
 }
-
-fn uninstall_systemd(dry_run: bool, skip_init: bool, service_name: &str, bin_path: &Path) {
-    let unit_path = Path::new(UNIT_DIR_SYSTEM).join(format!("{}.service", service_name));
-
-    // Stop & disable
-    section("Stopping & disabling");
-    if dry_run {
-        if skip_init {
-            println!(
-                "{C_CYAN}[DRY-RUN]{C_RESET} --skip-init: Would skip systemctl commands"
-            );
-        } else {
-            println!(
-                "{C_CYAN}[DRY-RUN]{C_RESET} Would run: systemctl stop {}",
-                service_name
-            );
-            println!(
-                "{C_CYAN}[DRY-RUN]{C_RESET} Would run: systemctl disable {}",
-                service_name
-            );
-        }
-    } else if skip_init {
-        println!("{C_YELLOW}[SKIP]{C_RESET} systemctl stop {}", service_name);
-        println!(
-            "{C_YELLOW}[SKIP]{C_RESET} systemctl disable {}",
-            service_name
-        );
-    } else {
-        let _ = run_cmd("systemctl", &["stop", service_name]);
-        let _ = run_cmd("systemctl", &["disable", service_name]);
-    }
-
-    // Remove unit + reload
-    section("Removing unit & reloading daemon");
-    if dry_run {
-        println!(
-            "{C_CYAN}[DRY-RUN]{C_RESET} Would remove: {}",
-            unit_path.display()
-        );
-        if !skip_init {
-            println!("{C_CYAN}[DRY-RUN]{C_RESET} Would run: systemctl daemon-reload");
-            println!(
-                "{C_CYAN}[DRY-RUN]{C_RESET} Would run: systemctl reset-failed {}",
-                service_name
-            );
-        }
-    } else {
-        if unit_path.exists() {
-            println!(
-                "{C_GREEN}[INFO]{C_RESET} Removing unit {}",
-                unit_path.display()
-            );
-            if let Err(e) = fs::remove_file(&unit_path) {
-                eprintln!(
-                    "{C_YELLOW}[WARN]{C_RESET} remove {}: {}",
-                    unit_path.display(),
-                    e
-                );
-            }
-        } else {
-            println!(
-                "{C_YELLOW}[WARN]{C_RESET} Unit not found at {}",
-                unit_path.display()
-            );
-        }
-        if skip_init {
-            println!("{C_YELLOW}[SKIP]{C_RESET} systemctl daemon-reload");
-            println!(
-                "{C_YELLOW}[SKIP]{C_RESET} systemctl reset-failed {}",
-                service_name
-            );
-        } else {
-            run_cmd_expect_ok("systemctl", &["daemon-reload"]);
-            let _ = run_cmd_quiet("systemctl", &["reset-failed", service_name]);
-        }
-    }
-
-    // Remove binary
-    remove_binary(dry_run, bin_path);
-
-    section("Done");
-    println!(
-        "{C_BGREEN}[SUCCESS]{C_RESET} {} uninstalled.",
-        service_name
-    );
-}
-
-fn uninstall_supervisor(dry_run: bool, skip_init: bool, service_name: &str, bin_path: &Path) {
-    let conf_path = supervisor_conf_path(service_name);
-
-    // Stop
-    section("Stopping service");
-    if dry_run {
-        if skip_init {
-            println!(
-                "{C_CYAN}[DRY-RUN]{C_RESET} --skip-init: Would skip supervisorctl commands"
-            );
-        } else {
-            println!(
-                "{C_CYAN}[DRY-RUN]{C_RESET} Would run: supervisorctl stop {}",
-                service_name
-            );
-        }
-    } else if skip_init {
-        println!(
-            "{C_YELLOW}[SKIP]{C_RESET} supervisorctl stop {}",
-            service_name
-        );
-    } else {
-        let _ = run_cmd("supervisorctl", &["stop", service_name]);
-    }
-
-    // Remove config + reread/update
-    section("Removing config & updating supervisor");
-    if dry_run {
-        println!(
-            "{C_CYAN}[DRY-RUN]{C_RESET} Would remove: {}",
-            conf_path.display()
-        );
-        if !skip_init {
-            println!("{C_CYAN}[DRY-RUN]{C_RESET} Would run: supervisorctl reread");
-            println!("{C_CYAN}[DRY-RUN]{C_RESET} Would run: supervisorctl update");
-        }
-    } else {
-        if conf_path.exists() {
-            println!(
-                "{C_GREEN}[INFO]{C_RESET} Removing config {}",
-                conf_path.display()
-            );
-            if let Err(e) = fs::remove_file(&conf_path) {
-                eprintln!(
-                    "{C_YELLOW}[WARN]{C_RESET} remove {}: {}",
-                    conf_path.display(),
-                    e
-                );
-            }
-        } else {
-            println!(
-                "{C_YELLOW}[WARN]{C_RESET} Config not found at {}",
-                conf_path.display()
-            );
-        }
-        if skip_init {
-            println!("{C_YELLOW}[SKIP]{C_RESET} supervisorctl reread");
-            println!("{C_YELLOW}[SKIP]{C_RESET} supervisorctl update");
-        } else {
-            let _ = run_cmd("supervisorctl", &["reread"]);
-            let _ = run_cmd("supervisorctl", &["update"]);
-        }
-    }
-
-    // Remove binary
-    remove_binary(dry_run, bin_path);
-
-    section("Done");
-    println!(
-        "{C_BGREEN}[SUCCESS]{C_RESET} {} uninstalled.",
-        service_name
-    );
-}
-
-fn remove_binary(dry_run: bool, bin_path: &Path) {
-    section("Removing binary");
-    if dry_run {
-        println!(
-            "{C_CYAN}[DRY-RUN]{C_RESET} Would remove: {}",
-            bin_path.display()
-        );
-    } else if bin_path.exists() {
-        println!(
-            "{C_GREEN}[INFO]{C_RESET} Removing binary {}",
-            bin_path.display()
-        );
-        if let Err(e) = fs::remove_file(bin_path) {
-            eprintln!(
-                "{C_YELLOW}[WARN]{C_RESET} remove {}: {}",
-                bin_path.display(),
-                e
-            );
-        }
-    } else {
-        println!(
-            "{C_YELLOW}[WARN]{C_RESET} Binary not found at {}",
-            bin_path.display()
-        );
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Supervisor helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn supervisor_conf_path(service_name: &str) -> PathBuf {
     PathBuf::from(SUPERVISOR_CONF_DIR).join(format!("{}.conf", service_name))
@@ -1282,37 +707,45 @@ killasgroup=true
     )
 }
 
-/// Toggle autostart= in a supervisor .conf file.
-fn set_supervisor_autostart(conf_path: &Path, enabled: bool) {
-    let content = fs::read_to_string(conf_path).unwrap_or_else(|e| {
-        exit_error(&format!("Read {}: {}", conf_path.display(), e));
-    });
-
-    let value = if enabled { "true" } else { "false" };
+fn supervisor_autostart(content: &str, service: &str, enabled: bool) -> io::Result<String> {
+    let section = format!("[program:{service}]");
+    let mut result = String::new();
+    let mut inside = false;
     let mut found = false;
-    let new_content: String = content
-        .lines()
-        .map(|line| {
-            let trimmed = line.trim();
-            if trimmed.starts_with("autostart") && trimmed.contains('=') {
-                found = true;
-                format!("autostart={}", value)
-            } else {
-                line.to_string()
+    let mut wrote = false;
+    for line in content.lines() {
+        let value = line.trim();
+        if value.starts_with('[') && value.ends_with(']') {
+            if inside && !wrote {
+                result.push_str(&format!("autostart={enabled}\n"));
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let final_content = if found {
-        format!("{}\n", new_content)
-    } else {
-        format!("{}\nautostart={}\n", new_content.trim_end(), value)
-    };
-
-    fs::write(conf_path, final_content).unwrap_or_else(|e| {
-        exit_error(&format!("Write {}: {}", conf_path.display(), e));
-    });
+            inside = value == section;
+            if inside && found {
+                return Err(io::Error::other("duplicate Supervisor program section"));
+            }
+            found |= inside;
+        }
+        if inside
+            && value
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "autostart")
+        {
+            if !wrote {
+                result.push_str(&format!("autostart={enabled}\n"));
+                wrote = true;
+            }
+        } else {
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+    if !found {
+        return Err(io::Error::other(format!("missing {section}")));
+    }
+    if inside && !wrote {
+        result.push_str(&format!("autostart={enabled}\n"));
+    }
+    Ok(result)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1360,12 +793,17 @@ impl std::fmt::Display for ServiceName {
 }
 
 fn is_valid_service_name(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 pub fn resolve_service(backend: &InitBackend, arg: Option<ServiceName>) -> ServiceInfo {
-    let services = list_corky_services(backend);
-
+    let mut services = list_corky_services(backend);
+    if elevated() {
+        services.retain(|s| !matches!(&s.backend, InitBackend::Systemd {scope} if scope=="user"));
+    }
     if services.is_empty() {
         exit_error("No Corky services found. You may need to install a service first.");
     }
@@ -1375,9 +813,7 @@ pub fn resolve_service(backend: &InitBackend, arg: Option<ServiceName>) -> Servi
             if services.len() == 1 {
                 services[0].clone()
             } else {
-                eprintln!(
-                    "{C_YELLOW}[WARN]{C_RESET} Multiple services found. Please specify one:"
-                );
+                eprintln!("{C_YELLOW}[WARN]{C_RESET} Multiple services found. Please specify one:");
                 for (i, s) in services.iter().enumerate() {
                     eprintln!("  {}. {} ({})", i + 1, s.name, s.backend.display_label());
                 }
@@ -1434,20 +870,17 @@ fn interactive_select_service(services: &[ServiceInfo]) -> ServiceInfo {
         .map(|s| {
             format!(
                 "{} ({})",
-                s.name.replace("corky-", ""),
+                s.name.strip_prefix("corky-").unwrap_or(&s.name),
                 s.backend.display_label()
             )
         })
         .collect();
 
-    match inquire::Select::new("Select a service:", options.clone()).prompt() {
-        Ok(selected) => {
-            let index = options
-                .iter()
-                .position(|o| o == &selected)
-                .expect("selected option must exist");
-            services[index].clone()
-        }
+    match inquire::Select::new("Select a service:", options).raw_prompt() {
+        Ok(selected) => services
+            .get(selected.index)
+            .cloned()
+            .unwrap_or_else(|| exit_error("Service selection was invalid")),
         Err(_) => {
             eprintln!("{C_YELLOW}[WARN]{C_RESET} Service selection cancelled.");
             std::process::exit(1);
@@ -1470,28 +903,15 @@ pub fn is_root() -> bool {
     }
 }
 
-pub fn ensure_sudo_timestamp() {
-    if is_root() {
-        return;
-    }
-    let _ = Command::new(SUDO_BIN)
-        .arg("-v")
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status();
-}
-
 pub fn elevate_privileges(args: &[String], extra_env: &[(&str, &str)]) -> ! {
     if env::var_os(ENV_ELEVATED_FLAG).is_some() {
         eprintln!("{C_RED}Elevation loop detected; aborting.{C_RESET}");
         std::process::exit(1);
     }
-    ensure_sudo_timestamp();
-    let exe = env::current_exe().expect("Failed to get current executable path");
+    let exe = env::current_exe()
+        .unwrap_or_else(|e| exit_error(&format!("Failed to get current executable path: {e}")));
 
-    let cwd = env::current_dir().ok();
-    let cwd_str = cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+    let cwd = env::current_dir().unwrap_or_else(|e| exit_error(&format!("Working directory: {e}")));
 
     // Pass env vars as KEY=VALUE arguments to sudo (before the command).
     // This is more reliable than cmd.env() because sudo's default env_reset
@@ -1500,9 +920,9 @@ pub fn elevate_privileges(args: &[String], extra_env: &[(&str, &str)]) -> ! {
 
     cmd.arg(format!("{}=1", ENV_ELEVATED_FLAG));
 
-    if let Some(ref dir) = cwd_str {
-        cmd.arg(format!("{}={}", ENV_ORIGINAL_CWD, dir));
-    }
+    let mut original = std::ffi::OsString::from(format!("{ENV_ORIGINAL_CWD}="));
+    original.push(&cwd);
+    cmd.arg(original);
 
     for (key, value) in extra_env {
         cmd.arg(format!("{}={}", key, value));
@@ -1514,32 +934,30 @@ pub fn elevate_privileges(args: &[String], extra_env: &[(&str, &str)]) -> ! {
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    if let Some(dir) = cwd {
-        let _ = cmd.current_dir(dir);
-    }
+    cmd.current_dir(cwd);
 
-    let status = cmd.status().expect("Failed to execute sudo re-exec");
+    let status = cmd
+        .status()
+        .unwrap_or_else(|e| exit_error(&format!("Failed to execute sudo re-exec: {e}")));
     std::process::exit(status.code().unwrap_or(1));
 }
 
-fn elevate_if_needed(service_info: &ServiceInfo) {
-    let backend_str = service_info.backend.to_string();
-    match &service_info.backend {
-        InitBackend::Systemd { scope } => {
-            if scope == "system" && !is_root() {
-                ensure_sudo_timestamp();
-                let args: Vec<String> = env::args().skip(1).collect();
-                elevate_privileges(&args, &[(ENV_INIT_BACKEND, &backend_str)]);
-            }
-        }
+fn elevate_if_needed(service: &ServiceInfo, action: &str) {
+    if is_root() {
+        return;
+    }
+    let required = match &service.backend {
+        InitBackend::Systemd { scope } => scope == "system" && action != "status",
         InitBackend::Supervisor => {
-            // Supervisor: check if we can access the socket
-            if !is_root() && !run_cmd_quiet("supervisorctl", &["pid"]) {
-                ensure_sudo_timestamp();
-                let args: Vec<String> = env::args().skip(1).collect();
-                elevate_privileges(&args, &[(ENV_INIT_BACKEND, &backend_str)]);
-            }
+            matches!(action, "enable" | "disable") || !run_cmd_quiet("supervisorctl", &["pid"])
         }
+    };
+    if required {
+        // Keep an interactive user's exact choice when sudo changes the visible services.
+        elevate_privileges(
+            &[action.to_owned(), service.name.clone()],
+            &[(ENV_INIT_BACKEND, &service.backend.to_string())],
+        );
     }
 }
 
@@ -1573,43 +991,14 @@ pub fn section(title: &str) {
     );
 }
 
-fn run_cmd(cmd: &str, args: &[&str]) -> bool {
-    let status = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status();
-    match status {
-        Ok(s) => s.success(),
-        Err(e) => {
-            eprintln!(
-                "{C_RED}[ERROR]{C_RESET} Failed to execute {} {:?}: {}",
-                cmd, args, e
-            );
-            false
-        }
-    }
-}
-
 fn run_cmd_quiet(cmd: &str, args: &[&str]) -> bool {
-    let status = Command::new(cmd)
+    let status = deployment::manager(cmd)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
     status.map(|s| s.success()).unwrap_or(false)
-}
-
-fn run_cmd_expect_ok(cmd: &str, args: &[&str]) {
-    if !run_cmd(cmd, args) {
-        eprintln!(
-            "{C_RED}[ERROR]{C_RESET} Command failed: {} {:?}",
-            cmd, args
-        );
-        std::process::exit(1);
-    }
 }
 
 fn past_tense(action: &str) -> &str {
@@ -1623,7 +1012,17 @@ fn past_tense(action: &str) -> &str {
     }
 }
 
-fn validate_corky_package_or_exit() {
+fn load_package() -> CargoToml {
+    if elevated() {
+        if let Some(dir) = env::var_os(ENV_ORIGINAL_CWD) {
+            env::set_current_dir(&dir).unwrap_or_else(|e| {
+                exit_error(&format!(
+                    "Working directory {}: {e}",
+                    Path::new(&dir).display()
+                ))
+            });
+        }
+    }
     let cargo_toml = Path::new("Cargo.toml");
     if !cargo_toml.exists() {
         exit_error("No Cargo.toml found in the current directory.");
@@ -1634,82 +1033,134 @@ fn validate_corky_package_or_exit() {
         Err(e) => exit_error(&format!("Failed to read Cargo.toml: {}", e)),
     };
 
-    let parsed: CargoToml = match toml::from_str(&content) {
-        Ok(p) => p,
-        Err(e) => exit_error(&format!("Failed to parse Cargo.toml: {}", e)),
-    };
-
-    let is_corky = parsed
-        .corky
-        .and_then(|c| c.is_corky_package)
-        .unwrap_or(false);
-
-    if !is_corky {
-        eprintln!("{C_RED}[ERROR]{C_RESET} This does not appear to be a Corky package.");
-        eprintln!(
-            "{C_WHITE}A Corky package must have [corky] with is_corky_package = true in Cargo.toml.{C_RESET}"
-        );
-        std::process::exit(1);
+    let mut parsed: CargoToml = toml::from_str(&content)
+        .unwrap_or_else(|e| exit_error(&format!("Invalid Cargo.toml: {}", e.message())));
+    if !parsed.corky.is_corky_package {
+        exit_error("Cargo.toml must set [corky] is_corky_package = true");
     }
+    if !is_valid_service_name(&parsed.package.name)
+        || parsed.package.name.starts_with('-')
+        || ensure_corky_prefix(&parsed.package.name).len() + ".service".len() > 255
+    {
+        exit_error("Invalid Corky package name for a service or installation path");
+    }
+    if parsed
+        .package
+        .description
+        .as_deref()
+        .is_some_and(|s| s.chars().any(|c| c.is_control() && !c.is_whitespace()))
+    {
+        exit_error("Invalid control character in package description");
+    }
+    parsed.digest = artifact::digest_bytes(content.as_bytes());
+    if elevated() && env::var(ENV_MANIFEST_SHA256).as_deref() != Ok(&parsed.digest) {
+        exit_error("Cargo.toml changed during privilege elevation; retry from this checkout");
+    }
+
+    parsed
 }
 
-pub fn pkg_name_and_description() -> Option<(String, String)> {
-    let cargo_toml = Path::new("Cargo.toml");
-    let content = fs::read_to_string(cargo_toml).ok()?;
-    let parsed: CargoToml = toml::from_str(&content).ok()?;
+fn qubes_layout(backend: &InitBackend, manifest: &CargoToml, uninstalling: bool) -> bool {
+    if !matches!(backend, InitBackend::Systemd { .. }) {
+        return false;
+    }
+    let name = &manifest.package.name;
+    let previously_managed =
+        uninstalling && is_valid_service_name(name) && qubes::has_hook(&ensure_corky_prefix(name));
+    if !(manifest.corky.qubes_autostart || previously_managed) {
+        return false;
+    }
+    if !is_valid_service_name(name) {
+        exit_error("Invalid service name for Qubes autostart");
+    }
+    qubes::persistent_appvm().unwrap_or_else(|e| exit_error(&format!("Reading QubesDB: {e}")))
+}
 
-    let name = parsed
-        .package
-        .as_ref()
-        .and_then(|p| p.name.clone())
-        .unwrap_or_else(|| "corky".to_string());
+fn mutation_lock(needed: bool) -> Option<fs::File> {
+    needed
+        .then(files::lock)
+        .transpose()
+        .unwrap_or_else(|e| exit_error(&format!("Locking Corky installation: {e}")))
+}
 
-    let description = parsed
-        .package
-        .as_ref()
-        .and_then(|p| p.description.clone())
-        .unwrap_or_else(|| "corky service".to_string());
+fn elevated() -> bool {
+    is_root() && env::var(ENV_ELEVATED_FLAG).as_deref() == Ok("1")
+}
 
-    Some((name, description))
+fn id_value(args: &[&str]) -> String {
+    let output = Command::new("id")
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| exit_error(&format!("Resolving service account: {e}")));
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success()
+        || value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '%')
+    {
+        exit_error("Cannot resolve the service account or primary group");
+    }
+    value
 }
 
 fn installing_user() -> String {
     if is_root() {
-        if let Ok(sudo_user) = env::var("SUDO_USER") {
-            if !sudo_user.is_empty() {
-                return sudo_user;
+        if let Ok(uid) = env::var("SUDO_UID") {
+            if uid.parse::<u32>().is_err() {
+                exit_error("Invalid invoking user ID");
             }
+            return id_value(&["-un", "--", &uid]);
         }
-        "root".to_string()
-    } else {
-        env::var("USER").unwrap_or_else(|_| "user".to_string())
     }
+    id_value(&["-un"])
 }
-
 fn primary_group_for_user(username: &str) -> String {
-    if let Ok(output) = Command::new("id").args(["-gn", username]).output() {
-        if output.status.success() {
-            let group = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !group.is_empty() {
-                return group;
-            }
-        }
-    }
-    username.to_string()
+    id_value(&["-gn", "--", username])
 }
 
-pub fn compute_file_checksum(path: &Path) -> Option<String> {
-    let data = fs::read(path).ok()?;
-    let len = data.len();
-    let mut xor_sum: u64 = 0;
-    for chunk in data.chunks(8) {
-        let mut val: u64 = 0;
-        for (i, &byte) in chunk.iter().enumerate() {
-            val |= (byte as u64) << (i * 8);
-        }
-        xor_sum ^= val;
+fn build_command() -> Command {
+    if is_root() && env::var("SUDO_UID").is_ok_and(|uid| uid != "0") {
+        // A direct 'sudo corky install' still builds as the original user.
+        let user = installing_user();
+        let passwd = Command::new("getent")
+            .args(["passwd", &user])
+            .output()
+            .unwrap_or_else(|e| exit_error(&e.to_string()));
+        let entry = String::from_utf8_lossy(&passwd.stdout);
+        let home = entry
+            .split(':')
+            .nth(5)
+            .filter(|_| passwd.status.success())
+            .unwrap_or_else(|| exit_error("Cannot locate invoking user's home"));
+        let rustup_cargo = Path::new(home).join(".cargo/bin/cargo");
+        let mut cmd = Command::new(SUDO_BIN);
+        cmd.args(["-H", "-u", &user, "--"])
+            .arg(if rustup_cargo.is_file() {
+                rustup_cargo
+            } else {
+                PathBuf::from("cargo")
+            });
+        cmd
+    } else {
+        Command::new("cargo")
     }
-    Some(format!("{:016x}{:016x}", len, xor_sum))
+}
+
+fn config_path_value(path: &Path, backend: &InitBackend) -> Result<String, String> {
+    let value = path
+        .to_str()
+        .ok_or("Working directory must be UTF-8 for service registration")?;
+    if value.chars().any(char::is_control)
+        || value.ends_with([' ', '\\'])
+        || (matches!(backend, InitBackend::Supervisor)
+            && (value.contains(" ;") || value.contains(" #")))
+    {
+        return Err(
+            "Working directory cannot be represented literally in the service configuration".into(),
+        );
+    }
+    Ok(value.replace('%', "%%"))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1721,27 +1172,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_detect_backend_env_override_supervisor() {
-        let prev = env::var(ENV_INIT_BACKEND).ok();
-        unsafe { env::set_var(ENV_INIT_BACKEND, "supervisor") };
-        let backend = detect_backend();
-        assert_eq!(backend, InitBackend::Supervisor);
-        match prev {
-            Some(v) => unsafe { env::set_var(ENV_INIT_BACKEND, v) },
-            None => unsafe { env::remove_var(ENV_INIT_BACKEND) },
-        }
+    fn backend_overrides_accept_supported_managers() {
+        assert_eq!(
+            backend_override("SUPERVISOR"),
+            Some(InitBackend::Supervisor)
+        );
+        assert!(matches!(
+            backend_override("systemd"),
+            Some(InitBackend::Systemd { .. })
+        ));
+        assert!(backend_override("missing").is_none());
     }
 
     #[test]
-    fn test_detect_backend_env_override_systemd() {
-        let prev = env::var(ENV_INIT_BACKEND).ok();
-        unsafe { env::set_var(ENV_INIT_BACKEND, "systemd") };
-        let backend = detect_backend();
-        assert!(matches!(backend, InitBackend::Systemd { .. }));
-        match prev {
-            Some(v) => unsafe { env::set_var(ENV_INIT_BACKEND, v) },
-            None => unsafe { env::remove_var(ENV_INIT_BACKEND) },
-        }
+    fn autostart_edits_only_the_selected_program() {
+        let initial =
+            "[program:corky-a]\ncommand=/a\nautostart_delay=1\n[program:corky-b]\nautostart=true\n";
+        let updated = supervisor_autostart(initial, "corky-a", false).unwrap();
+        assert!(
+            updated
+                .contains("autostart_delay=1\nautostart=false\n[program:corky-b]\nautostart=true")
+        );
+        assert!(supervisor_autostart(initial, "corky-c", false).is_err());
+        assert_eq!(
+            supervisor_autostart(&updated, "corky-a", false).unwrap(),
+            updated
+        );
+    }
+
+    #[test]
+    fn registration_preserves_literal_percent_in_paths() {
+        let b = InitBackend::Systemd {
+            scope: "system".into(),
+        };
+        assert_eq!(
+            config_path_value(Path::new("/opt/my 50% project"), &b).unwrap(),
+            "/opt/my 50%% project"
+        );
+        assert!(config_path_value(Path::new("/opt/line\nbreak"), &b).is_err());
     }
 
     #[test]
@@ -1766,7 +1234,10 @@ mod tests {
 
     #[test]
     fn test_service_name_parsing() {
-        assert!(matches!("auto".parse::<ServiceName>(), Ok(ServiceName::Auto)));
+        assert!(matches!(
+            "auto".parse::<ServiceName>(),
+            Ok(ServiceName::Auto)
+        ));
         assert!(matches!("all".parse::<ServiceName>(), Ok(ServiceName::All)));
         assert!(matches!(
             "interactive".parse::<ServiceName>(),
@@ -1802,10 +1273,7 @@ mod tests {
     #[test]
     fn test_supervisor_conf_path() {
         let path = supervisor_conf_path("corky-zmq");
-        assert_eq!(
-            path,
-            PathBuf::from("/etc/supervisor/conf.d/corky-zmq.conf")
-        );
+        assert_eq!(path, PathBuf::from("/etc/supervisor/conf.d/corky-zmq.conf"));
     }
 
     #[test]

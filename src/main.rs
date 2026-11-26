@@ -1,14 +1,16 @@
+mod artifact;
+mod files;
 mod init;
+mod qubes;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use clap_complete::{generate, Shell};
+use clap_complete::{Shell, generate};
 use std::io;
 
 use init::{
-    check_migration_warning, detect_backend, install_service, list_corky_services,
-    resolve_service, run_service_action, run_service_disable, run_service_enable,
-    run_service_logs, uninstall_service, ServiceName,
-    C_BOLD, C_RESET,
+    C_BOLD, C_RESET, ServiceName, check_migration_warning, detect_backend, install_service,
+    list_corky_services, resolve_service, run_service_action, run_service_logs,
+    set_service_enabled, uninstall_service,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -36,7 +38,12 @@ const BANNER: &str = r#"
 // CLI
 // ─────────────────────────────────────────────────────────────────────────────
 #[derive(Parser)]
-#[command(name = "corky", version = "0.1.0", author = "Your Name", about = "Corky CLI manager")]
+#[command(
+    name = "corky",
+    version = "0.1.0",
+    author = "Your Name",
+    about = "Corky CLI manager"
+)]
 #[command(before_help = BANNER)]
 #[command(arg_required_else_help = true)]
 #[command(propagate_version = true)]
@@ -121,12 +128,9 @@ fn main() {
     let cli = Cli::parse();
 
     // Completion commands don't need backend detection (avoids errors in dev containers)
-    match &cli.command {
-        Commands::Completion { shell } => {
-            generate_completion(*shell);
-            return;
-        }
-        _ => {}
+    if let Commands::Completion { shell } = &cli.command {
+        generate_completion(*shell);
+        return;
     }
 
     // Detect init system once, use everywhere
@@ -164,11 +168,11 @@ fn main() {
         }
         Commands::Enable { service } => {
             let info = resolve_service(&backend, service.clone());
-            run_service_enable(&info);
+            set_service_enabled(&info, true);
         }
         Commands::Disable { service } => {
             let info = resolve_service(&backend, service.clone());
-            run_service_disable(&info);
+            set_service_enabled(&info, false);
         }
         Commands::List => {
             let services = list_corky_services(&backend);
@@ -189,7 +193,7 @@ fn main() {
         Commands::Completion { .. } => unreachable!(), // handled above
         Commands::CompletionItems => {
             for s in list_corky_services(&backend) {
-                println!("{}", s.name.replace("corky-", ""));
+                println!("{}", s.name.strip_prefix("corky-").unwrap_or(&s.name));
             }
         }
     }
